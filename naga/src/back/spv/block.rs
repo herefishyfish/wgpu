@@ -4246,10 +4246,7 @@ impl BlockContext<'_> {
                 Statement::RayQuery { query, ref fun } => {
                     self.write_ray_query_function(query, fun, &mut block);
                 }
-                Statement::SubgroupBallot {
-                    result,
-                    ref predicate,
-                } => {
+                Statement::SubgroupBallot { result, predicate } => {
                     self.write_subgroup_ballot(predicate, result, &mut block)?;
                 }
                 Statement::SubgroupCollectiveOperation {
@@ -4266,6 +4263,13 @@ impl BlockContext<'_> {
                     result,
                 } => {
                     self.write_subgroup_gather(mode, argument, result, &mut block)?;
+                }
+                Statement::SubgroupBallotFindBit {
+                    order,
+                    argument,
+                    result,
+                } => {
+                    self.write_subgroup_ballot_find_bit(order, argument, result, &mut block)?;
                 }
                 Statement::CooperativeStore { target, ref data } => {
                     let target_id = self.cached[target];

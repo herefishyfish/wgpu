@@ -1,6 +1,6 @@
 use block2::StackBlock;
 use objc2::rc::{autoreleasepool, Retained};
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
+use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{available, sel};
 use objc2_foundation::{NSError, NSOperatingSystemVersion, NSProcessInfo, NSString};
 use objc2_metal::{
@@ -21,12 +21,18 @@ use super::{OsFeatures, TimestampQuerySupport};
 
 /// Check if a device's class has a given method in its method table.
 ///
-/// This mirrors the check that `objc2` performs internally (in debug builds)
-/// before sending a message. We use it to skip method calls that would panic
-/// on proxy objects like Apple's `CaptureMTLDevice`, which forwards messages
-/// at runtime but doesn't declare the methods in its class.
-fn device_class_responds_to(device: &ProtocolObject<dyn MTLDevice>, sel: Sel) -> bool {
-    AnyObject::class(device.as_ref()).responds_to(sel)
+/// This mirrors the check that `objc2` performs internally (when `debug_assertions`
+/// is active) before sending a message. We use it to skip method calls that would
+/// panic on proxy objects like Apple's `CaptureMTLDevice`, which forwards messages
+/// at runtime but doesn't declare the methods in its class. See
+/// <https://github.com/gfx-rs/wgpu/issues/10028>.
+#[cfg(debug_assertions)]
+fn is_valid_objc_call(device: &ProtocolObject<dyn MTLDevice>, sel: Sel) -> bool {
+    objc2::runtime::AnyObject::class(device.as_ref()).responds_to(sel)
+}
+#[cfg(not(debug_assertions))]
+fn is_valid_objc_call(_device: &ProtocolObject<dyn MTLDevice>, _sel: Sel) -> bool {
+    true
 }
 
 /// Whether the render ICB probe may run on this device. Apple's paravirtual
@@ -116,6 +122,31 @@ impl crate::Adapter for super::Adapter {
         _memory_hints: &wgt::MemoryHints,
     ) -> Result<crate::OpenDevice<super::Api>, crate::DeviceError> {
         autoreleasepool(|_| {
+            #[cfg(debug_assertions)]
+            {
+                // Detect and warn if our feature detection may be degraded due to
+                // the Metal capture device. See `is_valid_objc_call` and
+                // <https://github.com/gfx-rs/wgpu/issues/10028>.
+                use core::sync::atomic::{AtomicBool, Ordering};
+                static MTL_DEBUG_DEVICES: &[&str] = &[
+                    "CaptureMTLDevice",
+                    // others...?
+                ];
+                static WARN_ONCE: AtomicBool = AtomicBool::new(false);
+                let class = objc2::runtime::AnyObject::class(self.shared.device.as_ref())
+                    .name()
+                    .to_string_lossy();
+                if let Some(class) = MTL_DEBUG_DEVICES.iter().find(|&&c| class == c) {
+                    if !WARN_ONCE.fetch_or(true, Ordering::SeqCst) {
+                        log::warn!(
+                            "Metal debug device ({class}) detected. Some Metal features may \
+                            be incorrectly detected as not supported. \
+                            See <https://github.com/gfx-rs/wgpu/issues/10028>."
+                        );
+                    }
+                }
+            }
+
             let device = &self.shared.device;
 
             let cq_desc = MTLCommandQueueDescriptor::new();
@@ -400,11 +431,12 @@ impl crate::Adapter for super::Adapter {
                 flags
             }
             Tf::NV12 | Tf::P010 => {
-                return Tfc::COLOR_ATTACHMENT
-                    | Tfc::COLOR_ATTACHMENT_BLEND
-                    | Tfc::SAMPLED_LINEAR
-                    | Tfc::COPY_SRC
-                    | Tfc::COPY_DST
+                let plane_caps = |aspect| unsafe {
+                    self.texture_format_capabilities(format.aspect_specific_format(aspect).unwrap())
+                };
+                return plane_caps(wgt::TextureAspect::Plane0)
+                    & plane_caps(wgt::TextureAspect::Plane1)
+                    & (Tfc::VALID_FOR_MULTI_PLANAR | Tfc::COPY_SRC | Tfc::COPY_DST);
             }
             Tf::Rgb9e5Ufloat => {
                 if pc.msaa_apple3 {
@@ -479,8 +511,9 @@ impl crate::Adapter for super::Adapter {
         // Display-P3 and HDR (PQ/HLG) color spaces work regardless of the
         // physical display's gamut and are not gated on it here.
         let format_caps = |format: wgt::TextureFormat| {
-            let mut color_spaces =
-                wgt::SurfaceColorSpaces::SRGB | wgt::SurfaceColorSpaces::DISPLAY_P3;
+            let mut color_spaces = wgt::SurfaceColorSpaces::SRGB
+                | wgt::SurfaceColorSpaces::DISPLAY_P3
+                | wgt::SurfaceColorSpaces::PASS_THROUGH;
             if format == wgt::TextureFormat::Rgba16Float {
                 // `Rgba16Float` enables Metal's extended dynamic range, in both
                 // linear (scRGB) and encoded (extended nonlinear sRGB) form,
@@ -740,7 +773,13 @@ impl super::CapabilitiesQuery {
         let version = NSProcessInfo::processInfo().operatingSystemVersion();
         let os_type = super::OsType::new(version, device);
 
-        let family_check = available!(macos = 10.15, ios = 13.0, tvos = 13.0, visionos = 1.0);
+        let family_check = available!(
+            macos = 10.15,
+            ios = 13.0,
+            tvos = 13.0,
+            watchos = 11.0,
+            visionos = 1.0
+        );
         let metal3 = family_check && device.supportsFamily(MTLGPUFamily::Metal3);
         let metal4 = family_check && device.supportsFamily(MTLGPUFamily::Metal4);
         let mut sample_count_mask = crate::TextureFormatCapabilities::MULTISAMPLE_X4; // 1 and 4 samples are supported on all devices
@@ -754,8 +793,13 @@ impl super::CapabilitiesQuery {
             sample_count_mask |= crate::TextureFormatCapabilities::MULTISAMPLE_X16;
         }
 
-        let rw_texture_tier = if available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
-        {
+        let rw_texture_tier = if available!(
+            macos = 10.13,
+            ios = 11.0,
+            tvos = 11.0,
+            watchos = 11.0,
+            visionos = 1.0
+        ) {
             device.readWriteTextureSupport()
         } else if available!(macos = 10.12) {
             if Self::supports_any(device, &[MTLFeatureSet::macOS_ReadWriteTextureTier2]) {
@@ -768,8 +812,13 @@ impl super::CapabilitiesQuery {
         };
 
         let mut timestamp_query_support = TimestampQuerySupport::empty();
-        if available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0)
-            && device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary)
+        if available!(
+            macos = 11.0,
+            ios = 14.0,
+            tvos = 14.0,
+            watchos = 11.0,
+            visionos = 1.0
+        ) && device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary)
         {
             // If we don't support at stage boundary, don't support anything else.
             timestamp_query_support.insert(TimestampQuerySupport::STAGE_BOUNDARIES);
@@ -786,14 +835,38 @@ impl super::CapabilitiesQuery {
             // `TimestampQuerySupport::INSIDE_WGPU_PASSES` emerges from the other flags.
         }
 
-        let argument_buffers = available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0)
-            .then(|| device.argumentBuffersSupport());
+        let argument_buffers = available!(
+            macos = 10.13,
+            ios = 11.0,
+            tvos = 11.0,
+            watchos = 11.0,
+            visionos = 1.0
+        )
+        .then(|| device.argumentBuffersSupport());
 
-        let msl_version = if available!(macos = 26.0, ios = 26.0, tvos = 26.0, visionos = 26.0) {
+        let msl_version = if available!(
+            macos = 26.0,
+            ios = 26.0,
+            tvos = 26.0,
+            watchos = 26.0,
+            visionos = 26.0
+        ) {
             MTLLanguageVersion::Version4_0
-        } else if available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0) {
+        } else if available!(
+            macos = 15.0,
+            ios = 18.0,
+            tvos = 18.0,
+            watchos = 11.0,
+            visionos = 2.0
+        ) {
             MTLLanguageVersion::Version3_2
-        } else if available!(macos = 14.0, ios = 17.0, tvos = 17.0, visionos = 1.0) {
+        } else if available!(
+            macos = 14.0,
+            ios = 17.0,
+            tvos = 17.0,
+            watchos = 10.0,
+            visionos = 1.0
+        ) {
             MTLLanguageVersion::Version3_1
         } else if available!(macos = 13.0, ios = 16.0, tvos = 16.0, visionos = 1.0) {
             MTLLanguageVersion::Version3_0
@@ -842,14 +915,18 @@ impl super::CapabilitiesQuery {
         // front; see `render_icb_probe_allowed`.
         let probe_allowed = render_icb_probe_allowed(is_virtual, os_type, argument_buffers);
         let indirect_command_buffers_rendering = probe_allowed
+            // MTLSimDevice aborts on `newIndirectCommandBufferWithDescriptor`
+            && !cfg!(target_abi = "sim")
+            // 32-bit watchOS aborts instead of failing the probe
+            && !cfg!(all(target_os = "watchos", target_pointer_width = "32"))
             && available!(
                 macos = 10.15,
                 ios = 13.0,
                 tvos = 13.0,
-                watchos = 6.0,
+                watchos = 11.0,
                 visionos = 1.0
             )
-            && device_class_responds_to(
+            && is_valid_objc_call(
                 device,
                 sel!(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:),
             );
@@ -874,6 +951,11 @@ impl super::CapabilitiesQuery {
         let indirect_command_buffers_optimize =
             !(family_check && device.supportsFamily(MTLGPUFamily::Apple4));
 
+        // The feature set tables have no watchOS entries. S8-class watches on
+        // watchOS 11 are the verified floor for indirect drawing.
+        let watchos_indirect_drawing =
+            available!(watchos = 11.0) && device.supportsFamily(MTLGPUFamily::Apple5);
+
         let mesh_shaders = family_check
                 && (device.supportsFamily(MTLGPUFamily::Metal3)
                     || device.supportsFamily(MTLGPUFamily::Apple7)
@@ -884,7 +966,13 @@ impl super::CapabilitiesQuery {
         Self {
             msl_version,
             // macOS 10.11 doesn't support read-write resources
-            fragment_rw_storage: available!(macos = 10.12, ios = 8.0, tvos = 8.0, visionos = 1.0),
+            fragment_rw_storage: available!(
+                macos = 10.12,
+                ios = 8.0,
+                tvos = 8.0,
+                watchos = 10.0,
+                visionos = 1.0
+            ),
             read_write_texture_tier: rw_texture_tier,
             msaa_desktop: os_type == super::OsType::Macos,
             msaa_apple3: (family_check && device.supportsFamily(MTLGPUFamily::Apple3))
@@ -898,6 +986,7 @@ impl super::CapabilitiesQuery {
             ),
             sampler_clamp_to_border: Self::supports_any(device, SAMPLER_CLAMP_TO_BORDER_SUPPORT),
             indirect_draw_dispatch: Self::supports_any(device, INDIRECT_DRAW_DISPATCH_SUPPORT)
+                || watchos_indirect_drawing
                 || cfg!(target_abi = "sim"),
             indirect_command_buffers_rendering,
             indirect_command_buffers_mesh,
@@ -905,7 +994,7 @@ impl super::CapabilitiesQuery {
             base_vertex_first_instance_drawing: Self::supports_any(
                 device,
                 BASE_VERTEX_FIRST_INSTANCE_SUPPORT,
-            ),
+            ) || watchos_indirect_drawing,
             dual_source_blending: Self::supports_any(device, DUAL_SOURCE_BLEND_SUPPORT),
             low_power: os_type != super::OsType::Macos || device.isLowPower(),
             headless: os_type == super::OsType::Macos && device.isHeadless(),
@@ -915,7 +1004,7 @@ impl super::CapabilitiesQuery {
             texture_cube_array: Self::supports_any(device, TEXTURE_CUBE_ARRAY_SUPPORT),
             supports_float_filtering: os_type == super::OsType::Macos
                 || (available!(macos = 11.0, ios = 14.0, tvos = 16.0, visionos = 1.0)
-                    && device_class_responds_to(device, sel!(supports32BitFloatFiltering))
+                    && is_valid_objc_call(device, sel!(supports32BitFloatFiltering))
                     && device.supports32BitFloatFiltering()),
             format_depth24_stencil8: os_type == super::OsType::Macos
                 && device.isDepth24Stencil8PixelFormatSupported(),
@@ -929,7 +1018,7 @@ impl super::CapabilitiesQuery {
             format_b5: os_type != super::OsType::Macos,
             format_bc: os_type == super::OsType::Macos
                 || (available!(macos = 11.0, ios = 16.4, tvos = 16.4, visionos = 1.0)
-                    && device_class_responds_to(device, sel!(supportsBCTextureCompression))
+                    && is_valid_objc_call(device, sel!(supportsBCTextureCompression))
                     && device.supportsBCTextureCompression()),
             format_eac_etc: os_type != super::OsType::Macos
                 // M1 in macOS supports EAC/ETC2
@@ -1222,7 +1311,7 @@ impl super::CapabilitiesQuery {
                 ios = 13.0,
                 tvos = 13.0,
                 visionos = 1.0
-            ) && device_class_responds_to(device, sel!(hasUnifiedMemory))
+            ) && is_valid_objc_call(device, sel!(hasUnifiedMemory))
             {
                 Some(device.hasUnifiedMemory())
             } else {
@@ -1255,10 +1344,7 @@ impl super::CapabilitiesQuery {
                     && (device.supportsFamily(MTLGPUFamily::Apple7)
                         || device.supportsFamily(MTLGPUFamily::Mac2)))
                 || (available!(macos = 10.15, ios = 14.0, tvos = 16.0, visionos = 1.0)
-                    && device_class_responds_to(
-                        device,
-                        sel!(supportsShaderBarycentricCoordinates),
-                    )
+                    && is_valid_objc_call(device, sel!(supportsShaderBarycentricCoordinates))
                     && device.supportsShaderBarycentricCoordinates()),
             // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf#page=3
             // See https://github.com/gfx-rs/wgpu/pull/8725 for more details
@@ -1311,6 +1397,8 @@ impl super::CapabilitiesQuery {
             supports_cooperative_matrix: family_check
                 && (device.supportsFamily(MTLGPUFamily::Apple7)
                     || device.supportsFamily(MTLGPUFamily::Mac2)),
+            // This `available!` condition is for residency sets, which are used by
+            // wgpu's ray tracing support, and not for ray tracing itself.
             // https://developer.apple.com/documentation/metal/mtlresidencyset
             supports_raytracing: if available!(
                 macos = 15.0,
@@ -1318,10 +1406,14 @@ impl super::CapabilitiesQuery {
                 tvos = 18.0,
                 visionos = 2.0,
             ) {
-                device_class_responds_to(device, sel!(supportsRaytracing))
-                    && device.supportsRaytracing()
-                    && device_class_responds_to(device, sel!(supportsRaytracingFromRender))
-                    && device.supportsRaytracingFromRender()
+                // This is the actual ray tracing feature detection. Runtime detection with
+                // `supportsRayTracing{,FromRender}` picks up a few devices before Apple6,
+                // but requires the capture device workaround.
+                (family_check && device.supportsFamily(MTLGPUFamily::Apple6))
+                    || (is_valid_objc_call(device, sel!(supportsRaytracing))
+                        && device.supportsRaytracing()
+                        && is_valid_objc_call(device, sel!(supportsRaytracingFromRender))
+                        && device.supportsRaytracingFromRender())
             } else {
                 false
             },
@@ -1350,6 +1442,7 @@ impl super::CapabilitiesQuery {
             | F::BGRA8UNORM_STORAGE
             | F::CLEAR_TEXTURE
             | F::CLIP_DISTANCES
+            | F::COMPUTE_PIPELINE_SUBGROUP_SIZE
             | F::DEPTH32FLOAT_STENCIL8
             | F::EXTERNAL_TEXTURE
             | F::FLOAT32_BLENDABLE
@@ -1696,6 +1789,7 @@ impl super::CapabilitiesQuery {
             },
             downlevel,
             cooperative_matrix_properties: self.cooperative_matrix_properties(),
+            ray_tracing_invocation_reorder_mode: wgt::RayTracingInvocationReorderMode::None,
         }
     }
 

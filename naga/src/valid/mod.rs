@@ -26,7 +26,9 @@ use crate::{
 // merge the corresponding matches over expressions and statements.
 
 use crate::span::{AddSpan as _, WithSpan};
-pub use analyzer::{ExpressionInfo, FunctionInfo, GlobalUse, Uniformity, UniformityRequirements};
+pub use analyzer::{
+    ExpressionInfo, FunctionInfo, GlobalUse, InlinedSizeError, Uniformity, UniformityRequirements,
+};
 pub use compose::ComposeError;
 pub use expression::{check_literal_value, LiteralError};
 pub use expression::{ConstExpressionError, ExpressionError};
@@ -39,6 +41,15 @@ use self::handles::InvalidHandleError;
 
 /// Maximum size of a type, in bytes.
 pub const MAX_TYPE_SIZE: u32 = i32::MAX as u32;
+
+/// Maximum number of statements and expressions an entry point may contain if
+/// every call it makes, directly or indirectly, were inlined.
+///
+/// Nested calls can grow the inlined size of a function exponentially in its
+/// source size. Many shader compilers inline all calls, so such a shader could
+/// stall them or exhaust their memory. The [`Validator`] does not enforce this
+/// limit. Use [`FunctionInfo::check_inlined_size`] on each entry point.
+pub const MAX_INLINED_FUNCTION_SIZE: u64 = 128 * 1024 * 1024;
 
 bitflags::bitflags! {
     /// Validation flags.
@@ -185,9 +196,6 @@ bitflags::bitflags! {
         const SHADER_FLOAT16 = 1 << 26;
         /// Support for [`ImageClass::External`]
         const TEXTURE_EXTERNAL = 1 << 27;
-        /// Support for `quantizeToF16`, `pack2x16float`, and `unpack2x16float`, which store
-        /// `f16`-precision values in `f32`s.
-        const SHADER_FLOAT16_IN_FLOAT32 = 1 << 28;
         /// Support for fragment shader barycentric coordinates.
         const SHADER_BARYCENTRICS = 1 << 29;
         /// Support for task shaders, mesh shaders, and per-primitive fragment inputs
@@ -232,6 +240,8 @@ bitflags::bitflags! {
         /// Only useful together with [`Capabilities::RAY_TRACING_PIPELINE`], since
         /// hit objects exist only in ray tracing pipeline stages.
         const RAY_TRACING_INVOCATION_REORDER = 1 << 46;
+
+        // Free flag slot at 1 << 28
     }
 }
 
@@ -247,7 +257,9 @@ impl Capabilities {
             Self::DUAL_SOURCE_BLENDING => Some(Ext::DualSourceBlending),
             // NOTE: `SHADER_FLOAT16_IN_FLOAT32` _does not_ require the `f16` extension
             Self::SHADER_FLOAT16 => Some(Ext::F16),
+            Self::FLOAT64 => Some(Ext::WgpuF64),
             Self::SHADER_INT16 => Some(Ext::WgpuInt16),
+            Self::SHADER_INT64 => Some(Ext::WgpuInt64),
             Self::CLIP_DISTANCES => Some(Ext::ClipDistances),
             Self::MESH_SHADER => Some(Ext::WgpuMeshShader),
             Self::RAY_QUERY => Some(Ext::WgpuRayQuery),

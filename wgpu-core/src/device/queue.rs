@@ -20,9 +20,9 @@ use crate::device::trace::{Action, IntoTrace};
 use crate::{
     api_log,
     command::{
-        extract_texture_selector, validate_linear_texture_data, validate_texture_buffer_copy,
+        validate_linear_texture_data, validate_texture_buffer_copy,
         validate_texture_copy_dst_format, validate_texture_copy_range, ClearError,
-        CommandAllocator, CommandBuffer, CommandEncoder, CommandEncoderError, CopySide,
+        CommandAllocator, CommandBuffer, CommandEncoder, CommandEncoderError, CopyRange, CopySide,
         TransferError,
     },
     device::{DeviceError, QueueDescriptor, WaitIdleError},
@@ -277,12 +277,21 @@ impl Drop for Queue {
 
         // On Vulkan, pending presents are not tracked by fences.
         // wait_for_idle covers both fence-tracked submissions and pending presents.
-        match unsafe { self.raw.wait_for_idle() } {
+        let result = {
+            // Synchronizes with surfaces being configured on other threads.
+            let _command_indices = self.device.command_indices.write();
+            unsafe { self.raw.wait_for_idle() }
+        };
+        match result {
             Ok(()) => {}
             Err(hal::DeviceError::Lost) => {
                 self.device.handle_hal_error(hal::DeviceError::Lost);
             }
             Err(e) => {
+                log::error!("Unexpected error while waiting for queue idle on drop: {e:?}");
+                #[cfg(feature = "std")]
+                std::process::abort();
+                #[cfg(not(feature = "std"))]
                 panic!("Unexpected error while waiting for queue idle on drop: {e:?}");
             }
         }
@@ -1459,10 +1468,12 @@ impl Queue {
 
         // Note: Doing the copy range validation early is important because ensures that the
         // dimensions are not going to cause overflow in other parts of the validation.
-        let (hal_copy_size, array_layer_count) =
-            validate_texture_copy_range(&destination, &dst.desc, CopySide::Destination, size)?;
-
-        let (selector, dst_base) = extract_texture_selector(&destination, size, &dst)?;
+        let CopyRange {
+            hal_copy_extent,
+            hal_base: dst_base,
+            array_layer_count,
+            selector,
+        } = validate_texture_copy_range(&destination, &dst.desc, CopySide::Destination, size)?;
 
         validate_texture_copy_dst_format(dst.desc.format, destination.aspect)?;
 
@@ -1636,7 +1647,7 @@ impl Queue {
                         rows_per_image: Some(rows_per_image),
                     },
                     texture_base,
-                    size: hal_copy_size,
+                    size: hal_copy_extent,
                 }
             })
             .collect::<Vec<_>>();
@@ -1748,6 +1759,7 @@ impl Queue {
                 texture_size: src_width,
                 dimension: crate::resource::TextureErrorDimension::X,
                 side: CopySide::Source,
+                plane: None,
             }
             .into());
         }
@@ -1758,6 +1770,7 @@ impl Queue {
                 texture_size: src_height,
                 dimension: crate::resource::TextureErrorDimension::Y,
                 side: CopySide::Source,
+                plane: None,
             }
             .into());
         }
@@ -1768,16 +1781,22 @@ impl Queue {
                 texture_size: 1,
                 dimension: crate::resource::TextureErrorDimension::Z,
                 side: CopySide::Source,
+                plane: None,
             }
             .into());
         }
 
         // Note: Doing the copy range validation early is important because ensures that the
         // dimensions are not going to cause overflow in other parts of the validation.
-        let (hal_copy_size, _) =
-            validate_texture_copy_range(&destination, &dst.desc, CopySide::Destination, &size)?;
+        let CopyRange {
+            hal_copy_extent,
+            hal_base: dst_base,
+            array_layer_count: _,
+            selector,
+        } = validate_texture_copy_range(&destination, &dst.desc, CopySide::Destination, &size)?;
 
-        let (selector, dst_base) = extract_texture_selector(&destination, &size, &dst)?;
+        // Ensured by is_valid_external_image_copy_dst_texture_format.
+        assert!(dst_base.aspect == hal::FormatAspects::COLOR);
 
         let snatch_guard = self.device.snatchable_lock.read();
 
@@ -1852,7 +1871,7 @@ impl Queue {
                 aspect: hal::FormatAspects::COLOR,
             },
             dst_base,
-            size: hal_copy_size,
+            size: hal_copy_extent,
         };
 
         let mut trackers = self.device.trackers.lock();
@@ -2008,7 +2027,7 @@ impl Queue {
                         .ok()
                         .and_then(|data| mem::take(&mut data.trace_commands));
 
-                    let mut baked = match cmd_buf_data {
+                    let baked = match cmd_buf_data {
                         Ok(cmd_buf_data) => {
                             let res = validate_command_buffer(
                                 command_buffer,
@@ -2051,12 +2070,6 @@ impl Queue {
                         }
                     };
 
-                    if let Err(e) = baked
-                        .process_deferred_query_set_resolves(&self.device, &submission.snatch_guard)
-                    {
-                        break 'error Err(e.into());
-                    }
-
                     baked_command_buffers.push(baked);
                 }
 
@@ -2083,6 +2096,12 @@ impl Queue {
 
                 for mut baked in baked_command_buffers {
                     profiling::scope!("process baked commands");
+
+                    if let Err(e) = baked
+                        .process_deferred_query_set_resolves(&self.device, &submission.snatch_guard)
+                    {
+                        break 'error Err(e.into());
+                    }
 
                     // execute resource transitions
                     if let Err(e) = baked.encoder.open_pass(hal_label(

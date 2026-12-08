@@ -309,9 +309,7 @@ impl StatementGraph {
                     }
                 }
                 S::SubgroupBallot { result, predicate } => {
-                    if let Some(predicate) = predicate {
-                        self.dependencies.push((id, predicate, "predicate"));
-                    }
+                    self.dependencies.push((id, predicate, "predicate"));
                     self.emits.push((id, result));
                     "SubgroupBallot"
                 }
@@ -402,6 +400,18 @@ impl StatementGraph {
                             crate::Direction::Y => "SubgroupQuadSwapY",
                             crate::Direction::Diagonal => "SubgroupQuadSwapDiagonal",
                         },
+                    }
+                }
+                S::SubgroupBallotFindBit {
+                    order,
+                    argument,
+                    result,
+                } => {
+                    self.dependencies.push((id, argument, "arg"));
+                    self.emits.push((id, result));
+                    match order {
+                        crate::BallotFindBitOrder::Lsb => "SubgroupBallotFindLSB",
+                        crate::BallotFindBitOrder::Msb => "SubgroupBallotFindMSB",
                     }
                 }
                 S::CooperativeStore { target, data } => {
