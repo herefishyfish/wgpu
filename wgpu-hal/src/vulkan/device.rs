@@ -1286,11 +1286,18 @@ impl crate::Device for super::Device {
                 .max(self.shared.private_caps.shader_binding_table_alignment as u64);
         }
 
+        // Mappable buffers are mostly per-write staging: a dedicated allocation for each large
+        // one would cost a vkAllocateMemory and a map on every upload.
+        let size_for_dedicated = if is_cpu_read || is_cpu_write {
+            0
+        } else {
+            requirements.size
+        };
         let allocation_scheme = if should_use_dedicated_allocation(
             self.shared.extension_fns.dedicated_allocation,
             mem_info.requires_dedicated,
             mem_info.prefers_dedicated,
-            requirements.size,
+            size_for_dedicated,
         ) {
             gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw)
         } else {
